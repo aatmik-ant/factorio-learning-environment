@@ -131,10 +131,19 @@ class GymAgent(AgentABC):
             observation_formatter or BasicObservationFormatter()
         )
         self.conversation = Conversation()
+        # Raw Anthropic content blocks from last response (includes compaction blocks).
+        # Must be passed back on next API call for server-side compaction to work.
+        self._last_raw_content = None
         self.formatter = RecursiveReportFormatter(
-            chunk_size=16,
+            # High chunk_size so formatter stays in base-case path (just entity-data
+            # truncation + char cap). API compaction handles actual context management.
+            chunk_size=10_000,
             llm_call=self.api_factory.acall,
             cache_dir=".fle/summary_cache",
+            # Disable FLE's client-side summarization — we use API compaction now.
+            summarize_history=False,
+            # Very high limit — API compaction manages context, this is just a safety net.
+            max_chars=4_000_000,
         )
         self.generation_params = GenerationParameters(n=1, max_tokens=4096, model=model)
         self.system_prompt_formatter = system_prompt_formatter
@@ -163,11 +172,30 @@ class GymAgent(AgentABC):
     ):
         if previous_program:
             formatted_program = f"```python\n{previous_program.code}\n```"
-            self.conversation.add_agent_message(formatted_program)
+            # Store raw Anthropic content blocks in metadata so to_llm_messages can
+            # pass them back (preserves compaction blocks for server-side context mgmt).
+            # Fall back to text if raw content unavailable (e.g. non-Anthropic provider).
+            metadata = {}
+            if self._last_raw_content is not None:
+                metadata["anthropic_raw_content"] = self._last_raw_content
+                self._last_raw_content = None
+            self.conversation.add_agent_message(formatted_program, **metadata)
 
         formatted_obs = self.observation_formatter.format(observation).raw_str
         self.conversation.add_user_message(formatted_obs)
         self.conversation = await self.formatter.format_conversation(self.conversation)
+
+    def _to_llm_messages(self):
+        """Convert conversation to LLM messages, preferring raw Anthropic content
+        blocks (with compaction blocks) over text when available."""
+        out = []
+        for msg in self.conversation.messages:
+            raw = msg.metadata.get("anthropic_raw_content") if msg.metadata else None
+            if raw is not None:
+                out.append({"role": msg.role, "content": raw})
+            else:
+                out.append({"role": msg.role, "content": msg.content})
+        return out
 
     async def generate_policy(
         self,
@@ -183,12 +211,15 @@ class GymAgent(AgentABC):
             await self.update_conversation(observation, previous_program)
         try:
             model_response = await self.api_factory.acall(
-                messages=self.formatter.to_llm_messages(self.conversation),
+                messages=self._to_llm_messages(),
                 n_samples=1,
                 temperature=self.generation_params.temperature,
                 max_tokens=self.generation_params.max_tokens,
                 model=self.generation_params.model,
             )
+            # Stash raw Anthropic content blocks (including any compaction block)
+            # so they get stored on the next assistant message.
+            self._last_raw_content = getattr(model_response, "anthropic_raw_content", None)
             policy = parse_response(model_response)
             if not policy:
                 raise Exception("Policy not valid Python. Skipping.")

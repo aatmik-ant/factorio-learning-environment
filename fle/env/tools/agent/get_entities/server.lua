@@ -1,5 +1,19 @@
 global.actions.get_entities = function(player_index, radius, entity_names_json, position_x, position_y)
     local player = global.agent_characters[player_index]
+    -- Guard against dead/invalid player character
+    if not player or not player.valid then
+        -- Try to find any player character on the surface as fallback
+        local s = game.surfaces[1]
+        local chars = s.find_entities_filtered{name="character", force="player", limit=1}
+        if #chars > 0 and chars[1].valid then
+            player = chars[1]
+            global.agent_characters[player_index] = player
+        else
+            -- Respawn at origin
+            player = s.create_entity{name="character", position={0,0}, force="player"}
+            global.agent_characters[player_index] = player
+        end
+    end
     local position
     if position_x and position_y then
         position = {x = tonumber(position_x), y = tonumber(position_y)}
@@ -29,9 +43,11 @@ global.actions.get_entities = function(player_index, radius, entity_names_json, 
 
     local result = {}
     for _, entity in ipairs(entities) do
-        if entity.name ~= 'character' then
-            local serialized = global.utils.serialize_entity(entity)
-            table.insert(result, serialized)
+        if entity.valid and entity.name ~= 'character' and entity.name ~= 'entity-ghost' then
+            local ok, serialized = pcall(global.utils.serialize_entity, entity)
+            if ok then
+                table.insert(result, serialized)
+            end
         end
     end
     return dump(result)

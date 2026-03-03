@@ -105,6 +105,14 @@ class TrajectoryLogger:
             with open(prog_file, "w") as f:
                 f.write(program.code)
 
+            # Save full LLM response (planning + code) if available
+            if hasattr(program, "meta") and isinstance(program.meta, dict) and "text_response" in program.meta:
+                resp_file = os.path.join(
+                    self.log_dir, f"agent{agent_idx}_iter{iteration}_response.txt"
+                )
+                with open(resp_file, "w") as f:
+                    f.write(program.meta["text_response"])
+
         # Log observation
         formatted_obs = agent.observation_formatter.format(observation).raw_str
         if self.log_dir:

@@ -27,6 +27,7 @@ from fle.eval.tasks import (
     ThroughputTask,
     UnboundedThroughputTask,
     DefaultTask,
+    RocketLaunchTask,
     TaskABC,
 )
 
@@ -53,6 +54,7 @@ class TaskRegistry:
             "throughput": ThroughputTask,
             "unbounded_throughput": UnboundedThroughputTask,
             "default": DefaultTask,
+            "rocket_launch": RocketLaunchTask,
         }
 
     def get_task_config(self, task_key: str) -> BaseModel:

@@ -143,10 +143,20 @@ class Controller:
             script = command
         return script
 
+    @staticmethod
+    def _safe_lua_encode(arg):
+        """slpp.encode doesn't escape newlines/control chars in strings, which
+        produces unterminated Lua string literals when sent via RCON. Escape them."""
+        encoded = lua.encode(arg)
+        if isinstance(arg, str):
+            # slpp returns '"text"' — escape control chars inside the quotes
+            encoded = encoded.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        return encoded
+
     def execute(self, *args) -> Tuple[Dict, Any]:
         try:
             start = time.time()
-            parameters = [lua.encode(arg) for arg in args]
+            parameters = [self._safe_lua_encode(arg) for arg in args]
             invocation = f"pcall(global.actions.{self.name}{(', ' if parameters else '') + ','.join(parameters)})"
             wrapped = f"{COMMAND} a, b = {invocation}; rcon.print(dump({{a=a, b=b}}))"
             lua_response = self.connection.rcon_client.send_command(wrapped)

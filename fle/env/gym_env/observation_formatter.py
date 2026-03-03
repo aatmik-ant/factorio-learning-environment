@@ -198,8 +198,37 @@ class BasicObservationFormatter:
         if not entities:
             return "### Entities\nNone found"
 
+        # Fields that are pure noise in the observation: they never influence agent
+        # decisions but consume ~50% of token budget. The agent can query details via
+        # get_entities() if needed. Order matters — some patterns overlap.
+        NOISE_FIELD_PATTERNS = [
+            re.compile(r",\s*neighbours=\[[^\]]*\]"),       # ~20k chars/obs alone
+            re.compile(r",\s*dimensions=\([^)]*\)"),
+            re.compile(r",\s*tile_dimensions=\([^)]*\)"),
+            re.compile(r",\s*prototype=Prototype\.\w+,\s*\('[\w-]+',\s*<\w+\)>"),
+            re.compile(r",\s*health=\d+\.\d"),
+            re.compile(r",\s*id=\d+\.\d"),
+            re.compile(r",\s*energy=\d+\.\d"),
+            # Duplicate fields: lab_input/lab_modules/furnace_source/furnace_result are
+            # redundant copies of assembling_machine_input/output on every machine
+            re.compile(r",\s*lab_input=\{[^}]*\}"),
+            re.compile(r",\s*lab_modules=\{[^}]*\}"),
+            re.compile(r",\s*furnace_source=\{[^}]*\}"),
+            re.compile(r",\s*furnace_result=\{[^}]*\}"),
+            # fuel/turret_ammo show up on chests as dupes of inventory
+            re.compile(r",\s*fuel=\{'[^}]*\}"),
+            re.compile(r",\s*turret_ammo=\{'[^}]*\}"),
+        ]
+
+        def strip_noise_fields(entity_str: str) -> str:
+            for pat in NOISE_FIELD_PATTERNS:
+                entity_str = pat.sub("", entity_str)
+            return entity_str
+
         def clean_entity_string(entity_str: str) -> str:
             """Clean and format an entity string for better readability"""
+            # Strip noise fields first — ~50% char reduction
+            entity_str = strip_noise_fields(entity_str)
             # Remove class references and unnecessary information
             entity_str = entity_str.replace("class 'fle.env.entities.", "")
             entity_str = entity_str.replace("'>", "")

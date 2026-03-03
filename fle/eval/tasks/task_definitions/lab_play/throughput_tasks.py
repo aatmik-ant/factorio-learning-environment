@@ -35,14 +35,15 @@ STONE_WALL_THROUGHPUT = "stone_wall_throughput"
 SUFURIC_ACID_THROUGHPUT = "sufuric_acid_throughput"
 SULFUR_THROUGHPUT = "sulfur_throughput"
 UTILITY_SCIENCE_PACK_THROUGHPUT = "utility_science_pack_throughput"
+ROCKET_LAUNCH = "rocket_launch"
 
 
 class ThroughputTaskConfig(BaseModel):
     """Base configuration for all throughput tasks."""
 
-    task_type: Literal["throughput"] = "throughput"
+    task_type: Literal["throughput", "rocket_launch"] = "throughput"
     num_agents: int = 1
-    trajectory_length: int = 64
+    trajectory_length: int = 512
     holdout_wait_period: int = 60
     pre_holdout_wait_period: int = 60
 
@@ -133,6 +134,17 @@ utility_science_pack_throughput = ThroughputTaskConfig(
     throughput_entity=Prototype.UtilitySciencePack,
     quota=16,
     task_key=UTILITY_SCIENCE_PACK_THROUGHPUT,
+)
+
+# The ultimate challenge: launch a rocket. Success = produce any space-science-pack
+# (launching a rocket with a satellite yields 1000 at once).
+rocket_launch = ThroughputTaskConfig(
+    task_type="rocket_launch",
+    goal_description="Launch a rocket with a satellite into space. This produces 1000 space-science-pack on launch.",
+    throughput_entity="space-science-pack",
+    quota=1,
+    trajectory_length=1024,  # Double length — this is the hardest task
+    task_key=ROCKET_LAUNCH,
 )
 
 # Materials and components
@@ -271,6 +283,7 @@ THROUGHPUT_TASKS = {
     SUFURIC_ACID_THROUGHPUT: sufuric_acid_throughput,
     SULFUR_THROUGHPUT: sulfur_throughput,
     UTILITY_SCIENCE_PACK_THROUGHPUT: utility_science_pack_throughput,
+    ROCKET_LAUNCH: rocket_launch,
 }
 
 

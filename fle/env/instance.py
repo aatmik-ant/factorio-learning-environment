@@ -444,7 +444,7 @@ class FactorioInstance:
             self.lua_script_manager.load_init_into_game(script_name)
 
         if self.peaceful:
-            self.rcon_client.send_command("/sc global.remove_enemies()")
+            self.rcon_client.send_command("/sc global.utils.remove_enemies()")
 
         inventories = [self.initial_inventory] * self.num_agents
 

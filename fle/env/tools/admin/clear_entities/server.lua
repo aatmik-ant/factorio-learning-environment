@@ -36,6 +36,18 @@ global.actions.clear_entities = function(player_index)
                 item.destroy()
             end
         end
+
+        -- Clear entity ghosts (leftover from deconstruction/blueprints)
+        -- These block placements and accumulate across runs if not cleared
+        local ghosts = surface.find_entities_filtered{
+            area = area,
+            type = {"entity-ghost", "tile-ghost"}
+        }
+        for _, ghost in ipairs(ghosts) do
+            if ghost and ghost.valid then
+                ghost.destroy()
+            end
+        end
     end
 
     local function reset_character_inventory(player)

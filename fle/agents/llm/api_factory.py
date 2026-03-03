@@ -2,7 +2,8 @@ import os
 import logging
 
 from openai import AsyncOpenAI
-from tenacity import retry, wait_exponential
+from anthropic import AsyncAnthropic
+from tenacity import retry, wait_exponential, stop_after_attempt, before_sleep_log
 
 from fle.agents.llm.metrics import timing_tracker, track_timing_async
 from fle.agents.llm.utils import (
@@ -100,7 +101,8 @@ class APIFactory:
         for provider, config in self.PROVIDERS.items():
             if model.startswith(provider):
                 return config
-        raise ValueError(f"No provider found for model: {model}")
+        # Default to Anthropic API for unknown model names
+        return self.PROVIDERS["claude"]
 
     def _get_api_key(self, provider_config: dict) -> str:
         """Get API key with rotation if available
@@ -184,7 +186,7 @@ class APIFactory:
                 )
 
     @track_timing_async("llm_api_call")
-    @retry(wait=wait_exponential(multiplier=2, min=2, max=15))
+    @retry(wait=wait_exponential(multiplier=2, min=2, max=15), stop=stop_after_attempt(20), before_sleep=before_sleep_log(logging.getLogger(__name__), logging.WARNING))
     async def acall(self, **kwargs):
         model_to_use = kwargs.get("model", self.model)
         messages = kwargs.get("messages", [])
@@ -203,7 +205,14 @@ class APIFactory:
         # Get API key with rotation
         api_key = self._get_api_key(provider_config)
 
-        # Create client
+        # Use native Anthropic SDK for claude provider
+        use_anthropic_native = provider_config.get("base_url", "").startswith("https://api.anthropic.com")
+
+        if use_anthropic_native:
+            kwargs_clean = {k: v for k, v in kwargs.items() if k not in ("messages", "model")}
+            return await self._acall_anthropic(model_to_use, messages, api_key, provider_config, **kwargs_clean)
+
+        # Create OpenAI-compatible client for other providers
         client = AsyncOpenAI(
             base_url=provider_config["base_url"],
             api_key=api_key,
@@ -250,4 +259,153 @@ class APIFactory:
             # Mark key as having an error
             self._mark_key_result(provider_config, api_key, success=False, error=e)
             # Re-raise the exception to trigger retry mechanism
+            raise
+
+    async def _acall_anthropic(self, model, messages, api_key, provider_config, **kwargs):
+        """Call the native Anthropic Messages API."""
+        # Handle [1m] suffix (1M context window via beta header)
+        betas = []
+        if model.endswith("[1m]"):
+            model = model[:-4]
+            betas.append("context-1m-2025-08-07")
+        # Enable server-side compaction (automatic context summarization)
+        betas.append("compact-2026-01-12")
+        client = AsyncAnthropic(api_key=api_key)
+        kwargs.pop("messages", None)
+
+        # Extract system message from messages list
+        system_prompt = ""
+        user_messages = []
+        for msg in messages:
+            if msg.get("role") == "system":
+                system_prompt = msg.get("content", "")
+            else:
+                # If content is a list (native Anthropic content blocks, e.g. with
+                # compaction blocks from prior responses), pass through unchanged.
+                # Otherwise it's a string.
+                user_messages.append({"role": msg["role"], "content": msg["content"]})
+
+        try:
+            api_params = {
+                "model": model,
+                "messages": user_messages,
+                "max_tokens": kwargs.get("max_tokens", 4096),
+                "temperature": kwargs.get("temperature", 0.3),
+                # Server-side compaction: summarize when approaching ~700k tokens
+                # (leaves headroom on 1M context). Custom instructions focus on
+                # what matters for Factorio factory building.
+                "context_management": {
+                    "edits": [{
+                        "type": "compact_20260112",
+                        "trigger": {"type": "input_tokens", "value": 700000},
+                        "instructions": (
+                            "Summarize the Factorio factory-building history. "
+                            "Preserve: (1) ALL entity positions you've placed (assemblers, chemical plants, pipes, inserters, chests, poles), "
+                            "(2) which recipes are set on which machines, (3) the plan/TODO for what to build next, "
+                            "(4) key issues/bugs encountered and their solutions, (5) current stockpile amounts of key items. "
+                            "Use bullet points. Wrap in <summary></summary>."
+                        ),
+                    }]
+                },
+            }
+            if system_prompt:
+                # Prompt caching: cache the system prompt (29k+ tokens of API docs).
+                # Read cost is 10x cheaper than normal input. Cache persists 5 minutes.
+                api_params["system"] = [{
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }]
+            # Also cache everything except the last user message (the fresh observation).
+            # Max 4 cache_control blocks allowed — we use 2: system prompt + second-to-last msg.
+            # IMPORTANT: strip cache_control from ALL messages first (they accumulate from
+            # prior turns since we round-trip raw content blocks).
+            def _strip_cache_control(content):
+                if isinstance(content, list):
+                    return [
+                        {k: v for k, v in b.items() if k != "cache_control"}
+                        if isinstance(b, dict) else b
+                        for b in content
+                    ]
+                return content
+            for m in user_messages:
+                m["content"] = _strip_cache_control(m["content"])
+            # Now add ONE cache breakpoint on the second-to-last message
+            if len(user_messages) >= 2:
+                second_last = user_messages[-2]
+                content = second_last["content"]
+                if isinstance(content, str):
+                    user_messages[-2] = {
+                        "role": second_last["role"],
+                        "content": [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}],
+                    }
+                elif isinstance(content, list) and content:
+                    content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+
+            logging.info(f"Anthropic API call: model={model}, messages={len(user_messages)}, max_tokens={api_params.get('max_tokens')}")
+            response = await client.beta.messages.create(betas=betas, **api_params)
+            usage = response.usage
+            cache_info = ""
+            if hasattr(usage, 'cache_creation_input_tokens') and usage.cache_creation_input_tokens:
+                cache_info += f" +cache_write={usage.cache_creation_input_tokens}"
+            if hasattr(usage, 'cache_read_input_tokens') and usage.cache_read_input_tokens:
+                cache_info += f" +cache_read={usage.cache_read_input_tokens}"
+            logging.info(f"Anthropic API response: {usage.input_tokens}in/{usage.output_tokens}out{cache_info}")
+            if hasattr(usage, 'iterations') and usage.iterations:
+                for it in usage.iterations:
+                    if getattr(it, 'type', None) == 'compaction':
+                        logging.info(f"  COMPACTION fired: {it.input_tokens}in → summary {it.output_tokens}out")
+            self._mark_key_result(provider_config, api_key, success=True)
+
+            # Extract text and preserve raw content blocks (including any compaction block).
+            # The compaction block MUST be passed back on next request for context to be
+            # properly truncated server-side.
+            text_content = ""
+            raw_content_blocks = []
+            for block in response.content:
+                # Serialize each block to a dict so it can round-trip through JSON/pydantic.
+                # Use exclude_none=True to drop None fields like 'citations' that the API
+                # includes on output but rejects on input ("Extra inputs are not permitted").
+                if hasattr(block, 'model_dump'):
+                    block_dict = block.model_dump(exclude_none=True)
+                else:
+                    block_dict = {k: v for k, v in dict(block).items() if v is not None}
+                raw_content_blocks.append(block_dict)
+                # Compaction blocks have .content not .text; thinking blocks may have
+                # .text=None. Guard against None to avoid TypeError in string concat.
+                text_val = getattr(block, "text", None)
+                if text_val:
+                    text_content += text_val
+
+            class _Choice:
+                def __init__(self, text):
+                    self.message = type("M", (), {"content": text})()
+                    self.text = text
+
+            class _Usage:
+                def __init__(self, inp, out):
+                    self.prompt_tokens = inp
+                    self.completion_tokens = out
+                    self.input_tokens = inp
+                    self.output_tokens = out
+
+            class _Response:
+                def __init__(self, choices, usage, raw_content):
+                    self.choices = choices
+                    self.usage = usage
+                    # Native Anthropic content blocks (list of dicts). If this contains
+                    # a compaction block, it MUST be used as the assistant content on
+                    # the next API call rather than the extracted text.
+                    self.anthropic_raw_content = raw_content
+
+            wrapped = _Response(
+                choices=[_Choice(text_content)],
+                usage=_Usage(response.usage.input_tokens, response.usage.output_tokens),
+                raw_content=raw_content_blocks,
+            )
+            return wrapped
+
+        except Exception as e:
+            logging.error(f"Anthropic API error: {type(e).__name__}: {e}")
+            self._mark_key_result(provider_config, api_key, success=False, error=e)
             raise

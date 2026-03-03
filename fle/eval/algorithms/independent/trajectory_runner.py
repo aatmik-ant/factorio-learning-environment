@@ -167,6 +167,7 @@ class GymTrajectoryRunner:
                 "error_occurred": error_occurred,
                 "sweep_id": os.getenv("FLE_SWEEP_ID", "unknown"),
                 "production_score": production_score,
+                "text_response": policy.meta.text_response if hasattr(policy.meta, "text_response") else "",
             },
             depth=depth,
         )
@@ -303,7 +304,10 @@ class GymTrajectoryRunner:
                         return
 
             except Exception as e:
+                import traceback
                 print(
-                    f"Error in trajectory runner iteration {agent_steps[agent_idx]}: {e}"
+                    f"Error in trajectory runner iteration {agent_steps[agent_idx]}: {e}",
+                    flush=True,
                 )
+                traceback.print_exc()
                 continue
